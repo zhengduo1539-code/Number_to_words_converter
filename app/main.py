@@ -11,6 +11,7 @@ from app.bot.setup import configure_commands, create_bot, create_dispatcher
 from app.config import get_settings
 from app.db.database import create_client, create_session_factory, get_database, init_db
 from app.db.repository import initialize_defaults
+from app.services.polling_supervisor import run_polling_supervisor
 from app.services.reminder_scheduler import run_reminder_scheduler
 from app.web.server import create_web_app
 
@@ -25,6 +26,7 @@ database = get_database(mongo_client, settings)
 session_factory = create_session_factory(database)
 bot = create_bot(settings) if settings.bot_token else None
 dispatcher = create_dispatcher(session_factory, settings) if bot else None
+polling_status = {"active": False}
 
 
 @asynccontextmanager
@@ -55,8 +57,16 @@ async def lifespan(app: FastAPI):
             # every command appear unresponsive. Keep pending updates and
             # explicitly clear that stale webhook before getUpdates starts.
             await bot.delete_webhook(drop_pending_updates=False)
-            polling_task = asyncio.create_task(dispatcher.start_polling(bot))
-            logger.info("Telegram polling started")
+            # Let Uvicorn own SIGTERM/SIGINT. aiogram's default signal
+            # handlers can stop polling without stopping the ASGI process,
+            # leaving /healthz alive while the Telegram bot is no longer
+            # consuming updates. The supervisor also restarts polling if its
+            # task exits or raises unexpectedly.
+            polling_task = asyncio.create_task(
+                run_polling_supervisor(dispatcher, bot, polling_status),
+                name="telegram-polling-supervisor",
+            )
+            logger.info("Telegram polling supervisor started")
     if bot:
         reminder_task = asyncio.create_task(run_reminder_scheduler(bot, database))
         logger.info("Seven-day inactivity reminder scheduler started")
@@ -73,7 +83,7 @@ async def lifespan(app: FastAPI):
 
 
 if bot and dispatcher:
-    app = create_web_app(settings, bot, dispatcher)
+    app = create_web_app(settings, bot, dispatcher, polling_status)
     app.router.lifespan_context = lifespan
 else:
     app = FastAPI(title="Numbers to Words Converter", lifespan=lifespan)
@@ -96,8 +106,8 @@ else:
 
     @app.get("/ready")
     async def ready() -> dict[str, str]:
-        return {"status": "ready"}
+        return {"status": "not_ready"}
 
     @app.head("/ready")
     async def ready_head() -> Response:
-        return Response(status_code=200)
+        return Response(status_code=503)
